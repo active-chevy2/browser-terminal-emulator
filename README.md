@@ -1,4 +1,4 @@
-# Web Terminal
+# Browser Terminal Emulator
 
 <a href="https://www.aihonestybadge.com" target="_blank" rel="noopener"><img src="https://www.aihonestybadge.com/badges/ai-generated-small.svg" alt="AI Generated" height="20"></a>
 

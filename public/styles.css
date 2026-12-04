@@ -7,6 +7,7 @@ body {
   height: 100%;
   margin: 0;
   background-color: #0b0f14;
+  color: #d6e2f0;
   overflow: hidden;
 }
 
@@ -14,8 +15,14 @@ body {
   height: 100%;
   width: 100%;
   padding: 12px;
+  background-color: #0b0f14;
+  color: #d6e2f0;
 }
 
-.xterm {
+.xterm,
+.xterm-viewport,
+.xterm-screen,
+.xterm-rows {
   height: 100%;
+  color: #d6e2f0;
 }

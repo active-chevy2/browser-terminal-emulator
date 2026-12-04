@@ -52,15 +52,68 @@ function writePrompt() {
   term.write(getPrompt());
 }
 
+function parseWasmshItems(items) {
+  let stdout = "";
+  let stderr = "";
+
+  for (const item of items) {
+    if (item == null) continue;
+    if (typeof item === "string") {
+      stdout += item;
+      continue;
+    }
+    if (item.Stdout !== undefined) {
+      stdout += String(item.Stdout);
+    } else if (item.Stderr !== undefined) {
+      stderr += String(item.Stderr);
+    } else if (item.Diagnostic !== undefined) {
+      if (Array.isArray(item.Diagnostic)) {
+        const [level, message] = item.Diagnostic;
+        const formatted = `${level}: ${message}\n`;
+        if (String(level).toLowerCase() === "error") {
+          stderr += formatted;
+        } else {
+          stdout += formatted;
+        }
+      } else {
+        stderr += String(item.Diagnostic) + "\n";
+      }
+    }
+  }
+
+  return { stdout, stderr };
+}
+
 function normaliseResult(raw) {
   if (raw == null) return { stdout: "", stderr: "" };
-  if (typeof raw === "string") return { stdout: raw, stderr: "" };
+
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        return normaliseResult(JSON.parse(trimmed));
+      } catch {
+        return { stdout: raw, stderr: "" };
+      }
+    }
+    return { stdout: raw, stderr: "" };
+  }
+
+  if (Array.isArray(raw)) {
+    return parseWasmshItems(raw);
+  }
+
   if (raw instanceof Map) {
     return {
       stdout: raw.get("stdout") ?? raw.get("output") ?? "",
       stderr: raw.get("stderr") ?? raw.get("error") ?? "",
     };
   }
+
+  if (raw.Stdout !== undefined || raw.Stderr !== undefined || raw.Diagnostic !== undefined) {
+    return parseWasmshItems([raw]);
+  }
+
   return {
     stdout: raw.stdout ?? raw.output ?? "",
     stderr: raw.stderr ?? raw.error ?? "",
@@ -80,6 +133,49 @@ async function execInShell(commandLine) {
   }
 
   return normaliseResult(await runner.call(shell, commandLine));
+}
+
+async function initialiseRuntime(mod, ShellClass, instance) {
+  for (const [key, fn] of Object.entries(mod)) {
+    if (
+      key !== "default" &&
+      typeof fn === "function" &&
+      !fn.prototype &&
+      /init|setup|start|boot/i.test(key) &&
+      fn.length === 0
+    ) {
+      await fn();
+    }
+  }
+
+  const staticNames = Object.getOwnPropertyNames(ShellClass);
+  for (const name of staticNames) {
+    if (
+      typeof ShellClass[name] === "function" &&
+      /^(create|init|initialise|initialize)$/i.test(name) &&
+      ShellClass[name].length === 0
+    ) {
+      const created = await ShellClass[name]();
+      if (created && typeof created === "object") {
+        instance = created;
+      }
+    }
+  }
+
+  const proto = Object.getPrototypeOf(instance);
+  const methods = Object.getOwnPropertyNames(proto);
+  for (const name of methods) {
+    if (
+      name !== "constructor" &&
+      typeof instance[name] === "function" &&
+      /init|setup|start|boot/i.test(name) &&
+      instance[name].length === 0
+    ) {
+      await instance[name]();
+    }
+  }
+
+  return instance;
 }
 
 async function syncWorkingDirectory() {
@@ -264,7 +360,7 @@ async function boot() {
       throw new Error("Could not locate shell constructor in wasmsh_browser.js.");
     }
 
-    shell = new ShellClass();
+    shell = await initialiseRuntime(mod, ShellClass, new ShellClass());
 
     await execInShell(
       [

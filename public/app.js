@@ -62,13 +62,14 @@ function parseWasmshItems(items) {
       stdout += item;
       continue;
     }
-    if (item.Stdout !== undefined) {
-      stdout += String(item.Stdout);
-    } else if (item.Stderr !== undefined) {
-      stderr += String(item.Stderr);
-    } else if (item.Diagnostic !== undefined) {
-      if (Array.isArray(item.Diagnostic)) {
-        const [level, message] = item.Diagnostic;
+    if (item.Stdout !== undefined || item.stdout !== undefined) {
+      stdout += String(item.Stdout ?? item.stdout);
+    } else if (item.Stderr !== undefined || item.stderr !== undefined) {
+      stderr += String(item.Stderr ?? item.stderr);
+    } else if (item.Diagnostic !== undefined || item.diagnostic !== undefined) {
+      const diag = item.Diagnostic ?? item.diagnostic;
+      if (Array.isArray(diag)) {
+        const [level, message] = diag;
         const formatted = `${level}: ${message}\n`;
         if (String(level).toLowerCase() === "error") {
           stderr += formatted;
@@ -76,7 +77,7 @@ function parseWasmshItems(items) {
           stdout += formatted;
         }
       } else {
-        stderr += String(item.Diagnostic) + "\n";
+        stderr += String(diag) + "\n";
       }
     }
   }
@@ -110,105 +111,73 @@ function normaliseResult(raw) {
     };
   }
 
-  if (raw.Stdout !== undefined || raw.Stderr !== undefined || raw.Diagnostic !== undefined) {
+  if (
+    raw.Stdout !== undefined ||
+    raw.Stderr !== undefined ||
+    raw.Diagnostic !== undefined ||
+    raw.stdout !== undefined ||
+    raw.stderr !== undefined ||
+    raw.diagnostic !== undefined
+  ) {
     return parseWasmshItems([raw]);
   }
 
   return {
-    stdout: raw.stdout ?? raw.output ?? "",
-    stderr: raw.stderr ?? raw.error ?? "",
+    stdout: raw.output ?? "",
+    stderr: raw.error ?? "",
   };
 }
 
 async function execInShell(commandLine) {
   const runner =
+    shell.exec ||
     shell.execute ||
     shell.run ||
-    shell.exec ||
     shell.eval ||
     shell.step;
 
   if (typeof runner !== "function") {
-    throw new Error("No compatible execution method found on wasmsh instance.");
+    throw new Error("No compatible execution method found on WasmShell instance.");
   }
 
   return normaliseResult(await runner.call(shell, commandLine));
 }
 
-async function tryInvokeInit(target, fn) {
-  if (fn.length === 0) {
-    return await fn.call(target);
+async function initWasmShell(instance) {
+  if (typeof instance.init !== "function") {
+    return;
   }
-  if (fn.length === 1) {
+
+  const attempts = [
+    () => instance.init(),
+    () => instance.init("{}"),
+    () => instance.init({}),
+    () => instance.init(undefined, undefined),
+    () => instance.init({}, {}),
+    () => instance.init("{}", "{}"),
+    () => instance.init({ env: {}, files: {} }),
+    () => instance.init({ files: {}, env: [] }),
+  ];
+
+  const errors = [];
+
+  for (const attempt of attempts) {
     try {
-      return await fn.call(target, {});
-    } catch {
-      return await fn.call(target, undefined);
-    }
-  }
-  return undefined;
-}
-
-async function initialiseRuntime(mod, ShellClass, instance) {
-  const initPattern = /init|setup|start|boot|runtime|create|open|configure/i;
-
-  for (const [key, fn] of Object.entries(mod)) {
-    if (
-      key !== "default" &&
-      key !== "initSync" &&
-      typeof fn === "function" &&
-      !fn.prototype &&
-      initPattern.test(key)
-    ) {
-      try {
-        await tryInvokeInit(undefined, fn);
-      } catch {
-        // Ignore incompatible helper signatures.
+      await attempt();
+      const probe = await execInShell("pwd");
+      if (!probe.stderr || !/runtime not initialized/i.test(probe.stderr)) {
+        return;
       }
+      errors.push("init() returned without throwing, but runtime still reported not initialized");
+    } catch (err) {
+      errors.push(err?.message || String(err));
     }
   }
 
-  if (ShellClass) {
-    for (const name of Object.getOwnPropertyNames(ShellClass)) {
-      if (
-        name !== "length" &&
-        name !== "name" &&
-        name !== "prototype" &&
-        name !== "__wrap" &&
-        typeof ShellClass[name] === "function" &&
-        initPattern.test(name)
-      ) {
-        try {
-          const created = await tryInvokeInit(ShellClass, ShellClass[name]);
-          if (created && typeof created === "object") {
-            instance = created;
-          }
-        } catch {
-          // Ignore incompatible static helpers.
-        }
-      }
-    }
-  }
-
-  if (instance) {
-    const proto = Object.getPrototypeOf(instance);
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      if (
-        name !== "constructor" &&
-        name !== "free" &&
-        typeof instance[name] === "function" &&
-        initPattern.test(name)
-      ) {
-        try {
-          await tryInvokeInit(instance, instance[name]);
-        } catch {
-          // Ignore incompatible instance methods.
-        }
-      }
-    }
-  }
-
-  return instance;
+  const uniqueErrors = [...new Set(errors)].join(" | ");
+  throw new Error(
+    `WasmShell.init() failed (${instance.init.length} args).\nErrors: ${uniqueErrors}\nWrapper: ${instance.init.toString()}`
+  );
 }
 
 async function syncWorkingDirectory() {
@@ -383,28 +352,13 @@ async function boot() {
       await mod.default("/vendor/wasmsh/wasmsh_browser_bg.wasm");
     }
 
-    const ShellClass =
-      mod.WasmShell ||
-      mod.BrowserShell ||
-      mod.Shell ||
-      Object.values(mod).find((v) => typeof v === "function" && v.prototype);
-
-    const rawInstance = ShellClass ? new ShellClass() : mod;
-    shell = await initialiseRuntime(mod, ShellClass, rawInstance);
-
-    const probe = await execInShell("pwd");
-    if (probe.stderr && /runtime not initialized/i.test(probe.stderr)) {
-      const modExports = Object.keys(mod).join(", ");
-      const protoMethods = ShellClass
-        ? Object.getOwnPropertyNames(ShellClass.prototype).join(", ")
-        : "none";
-      const staticMethods = ShellClass
-        ? Object.getOwnPropertyNames(ShellClass).join(", ")
-        : "none";
-      throw new Error(
-        `Runtime still uninitialised.\nModule exports: [${modExports}]\nStatic methods: [${staticMethods}]\nInstance methods: [${protoMethods}]`
-      );
+    const ShellClass = mod.WasmShell || mod.BrowserShell || mod.Shell;
+    if (!ShellClass) {
+      throw new Error("Could not locate WasmShell export in wasmsh_browser.js.");
     }
+
+    shell = new ShellClass();
+    await initWasmShell(shell);
 
     await execInShell(
       [

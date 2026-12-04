@@ -1,121 +1,292 @@
-(() => {
-  const PROMPT = "$ ";
+const term = new Terminal({
+  cursorBlink: true,
+  fontFamily: 'Menlo, Consolas, "Liberation Mono", monospace',
+  fontSize: 15,
+  theme: {
+    background: "#0b0f14",
+    foreground: "#d6e2f0",
+    cursor: "#5eead4",
+  },
+});
 
-  const term = new Terminal({
-    cursorBlink: true,
-    fontFamily: 'Menlo, Consolas, "Liberation Mono", monospace',
-    fontSize: 15,
-    theme: {
-      background: "#0b0f14",
-      foreground: "#d6e2f0",
-      cursor: "#5eead4",
-    },
-  });
+const fitAddon = new FitAddon.FitAddon();
+term.loadAddon(fitAddon);
+term.open(document.getElementById("terminal"));
+fitAddon.fit();
+window.addEventListener("resize", () => fitAddon.fit());
 
-  const fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(document.getElementById("terminal"));
-  fitAddon.fit();
-  window.addEventListener("resize", () => fitAddon.fit());
+const history = [];
+let historyIndex = 0;
+let line = "";
+let cursor = 0;
+let shell = null;
+let ready = false;
+let currentDir = "/home/user";
 
-  // Commands. Each one receives the words after its name and returns text to print (or nothing).
-  const commands = {
-    help: () => "Commands: help, echo <text>, date, history, clear",
-    echo: (args) => args.join(" "),
-    date: () => new Date().toString(),
-    history: () =>
-      history.length
-        ? history.map((cmd, i) => `${i + 1}  ${cmd}`).join("\n")
-        : "No history yet.",
-    clear: () => {
-      term.clear();
-      return "";
-    },
+function writeText(text) {
+  term.write(String(text).replace(/\r?\n/g, "\r\n"));
+}
+
+function writeLine(text) {
+  writeText(text);
+  term.write("\r\n");
+}
+
+function getPrompt() {
+  const displayDir = currentDir === "/home/user"
+    ? "~"
+    : currentDir.replace(/^\/home\/user(?=\/)/, "~");
+  return `\x1b[38;2;94;234;212muser@web\x1b[0m:\x1b[38;2;125;211;252m${displayDir}\x1b[0m$ `;
+}
+
+function redrawLine() {
+  const prompt = getPrompt();
+  term.write("\x1b[2K\r" + prompt + line);
+  const offsetFromEnd = line.length - cursor;
+  if (offsetFromEnd > 0) {
+    term.write(`\x1b[${offsetFromEnd}D`);
+  }
+}
+
+function writePrompt() {
+  term.write(getPrompt());
+}
+
+function normaliseResult(raw) {
+  if (raw == null) return { stdout: "", stderr: "" };
+  if (typeof raw === "string") return { stdout: raw, stderr: "" };
+  if (raw instanceof Map) {
+    return {
+      stdout: raw.get("stdout") ?? raw.get("output") ?? "",
+      stderr: raw.get("stderr") ?? raw.get("error") ?? "",
+    };
+  }
+  return {
+    stdout: raw.stdout ?? raw.output ?? "",
+    stderr: raw.stderr ?? raw.error ?? "",
   };
+}
 
-  const history = [];
-  let historyIndex = 0;
-  let line = "";
+async function execInShell(commandLine) {
+  const runner =
+    shell.execute ||
+    shell.run ||
+    shell.exec ||
+    shell.eval ||
+    shell.step;
 
-  function writeLine(text) {
-    term.write(String(text).replace(/\r?\n/g, "\r\n") + "\r\n");
+  if (typeof runner !== "function") {
+    throw new Error("No compatible execution method found on wasmsh instance.");
   }
 
-  function writePrompt() {
-    term.write(PROMPT);
-  }
+  return normaliseResult(await runner.call(shell, commandLine));
+}
 
-  function run(input) {
-    const text = input.trim();
-    if (!text) return;
-
-    history.push(text);
-    const [name, ...args] = text.split(/\s+/);
-    const command = Object.hasOwn(commands, name) ? commands[name] : null;
-
-    if (!command) {
-      writeLine(`Unknown command: ${name}. Type "help" for a list.`);
+async function syncWorkingDirectory() {
+  try {
+    if (typeof shell.cwd === "function") {
+      const dir = await shell.cwd();
+      if (dir) currentDir = String(dir).trim();
       return;
     }
-
-    const output = command(args);
-    if (output) writeLine(output);
-  }
-
-  function submit() {
-    term.write("\r\n");
-    run(line);
-    line = "";
-    historyIndex = history.length;
-    writePrompt();
-  }
-
-  function backspace() {
-    if (line.length) {
-      line = line.slice(0, -1);
-      term.write("\b \b");
-    }
-  }
-
-  function cancel() {
-    term.write("^C\r\n");
-    line = "";
-    writePrompt();
-  }
-
-  function showHistory(step) {
-    if (!history.length) return;
-    historyIndex = Math.min(Math.max(historyIndex + step, 0), history.length);
-    line = historyIndex < history.length ? history[historyIndex] : "";
-    term.write("\x1b[2K\r" + PROMPT + line);
-  }
-
-  function handleInput(data) {
-    // Arrow keys and other escape sequences start with ESC.
-    if (data.startsWith("\x1b")) {
-      if (data === "\x1b[A" || data === "\x1bOA") showHistory(-1); // Up
-      else if (data === "\x1b[B" || data === "\x1bOB") showHistory(1); // Down
+    if (typeof shell.pwd === "function") {
+      const dir = await shell.pwd();
+      if (dir) currentDir = String(dir).trim();
       return;
     }
-
-    // Handle each character, so pasted text works too.
-    for (const ch of data) {
-      if (ch === "\r") submit();
-      else if (ch === "\x7f" || ch === "\b") backspace();
-      else if (ch === "\x03") cancel(); // Ctrl+C
-      else if (ch === "\x0c") { // Ctrl+L
-        term.clear();
-        writePrompt();
-        term.write(line);
-      } else if (ch >= " ") {
-        line += ch;
-        term.write(ch);
-      }
+    const { stdout } = await execInShell("pwd");
+    if (stdout && stdout.trim().startsWith("/")) {
+      currentDir = stdout.trim();
     }
+  } catch {
+    // Keep last known working directory if querying fails.
+  }
+}
+
+async function run(input) {
+  const text = input.trim();
+  if (!text) return;
+
+  history.push(text);
+  historyIndex = history.length;
+
+  if (text === "clear") {
+    term.clear();
+    return;
   }
 
-  term.onData(handleInput);
-  term.writeln("Web Terminal. Type 'help' to see the commands.");
+  try {
+    const { stdout, stderr } = await execInShell(text);
+    if (stdout) {
+      writeText(stdout);
+      if (!stdout.endsWith("\n")) term.write("\r\n");
+    }
+    if (stderr) {
+      term.write("\x1b[38;2;248;113;113m");
+      writeText(stderr);
+      if (!stderr.endsWith("\n")) term.write("\r\n");
+      term.write("\x1b[0m");
+    }
+    await syncWorkingDirectory();
+  } catch (err) {
+    term.write("\x1b[38;2;248;113;113m");
+    writeLine(err?.message || String(err));
+    term.write("\x1b[0m");
+  }
+}
+
+async function submit() {
+  term.write("\r\n");
+  const current = line;
+  line = "";
+  cursor = 0;
+  ready = false;
+  await run(current);
+  ready = true;
   writePrompt();
-  term.focus();
-})();
+}
+
+function backspace() {
+  if (cursor > 0) {
+    line = line.slice(0, cursor - 1) + line.slice(cursor);
+    cursor -= 1;
+    redrawLine();
+  }
+}
+
+function deleteForward() {
+  if (cursor < line.length) {
+    line = line.slice(0, cursor) + line.slice(cursor + 1);
+    redrawLine();
+  }
+}
+
+function deleteWordBackward() {
+  if (cursor === 0) return;
+  const before = line.slice(0, cursor).replace(/\s+$/, "");
+  const wordStart = before.lastIndexOf(" ") + 1;
+  line = line.slice(0, wordStart) + line.slice(cursor);
+  cursor = wordStart;
+  redrawLine();
+}
+
+function cancel() {
+  term.write("^C\r\n");
+  line = "";
+  cursor = 0;
+  writePrompt();
+}
+
+function showHistory(step) {
+  if (!history.length) return;
+  historyIndex = Math.min(Math.max(historyIndex + step, 0), history.length);
+  line = historyIndex < history.length ? history[historyIndex] : "";
+  cursor = line.length;
+  redrawLine();
+}
+
+function handleInput(data) {
+  if (!ready) return;
+
+  if (data.startsWith("\x1b")) {
+    if (data === "\x1b[A" || data === "\x1bOA") showHistory(-1);
+    else if (data === "\x1b[B" || data === "\x1bOB") showHistory(1);
+    else if (data === "\x1b[D" || data === "\x1bOD") {
+      if (cursor > 0) {
+        cursor -= 1;
+        term.write("\x1b[D");
+      }
+    } else if (data === "\x1b[C" || data === "\x1bOC") {
+      if (cursor < line.length) {
+        cursor += 1;
+        term.write("\x1b[C");
+      }
+    } else if (data === "\x1b[H" || data === "\x1b[1~") {
+      cursor = 0;
+      redrawLine();
+    } else if (data === "\x1b[F" || data === "\x1b[4~") {
+      cursor = line.length;
+      redrawLine();
+    } else if (data === "\x1b[3~") {
+      deleteForward();
+    }
+    return;
+  }
+
+  for (const ch of data) {
+    if (ch === "\r") {
+      void submit();
+      return;
+    } else if (ch === "\x7f" || ch === "\b") {
+      backspace();
+    } else if (ch === "\x03") {
+      cancel();
+    } else if (ch === "\x0c") {
+      term.clear();
+      redrawLine();
+    } else if (ch === "\x01") {
+      cursor = 0;
+      redrawLine();
+    } else if (ch === "\x05") {
+      cursor = line.length;
+      redrawLine();
+    } else if (ch === "\x15") {
+      line = line.slice(cursor);
+      cursor = 0;
+      redrawLine();
+    } else if (ch === "\x17") {
+      deleteWordBackward();
+    } else if (ch >= " ") {
+      line = line.slice(0, cursor) + ch + line.slice(cursor);
+      cursor += 1;
+      redrawLine();
+    }
+  }
+}
+
+async function boot() {
+  term.onData(handleInput);
+  term.writeln("Initialising WebAssembly POSIX shell...");
+
+  try {
+    const mod = await import("/vendor/wasmsh/wasmsh_browser.js");
+    if (typeof mod.default === "function") {
+      await mod.default("/vendor/wasmsh/wasmsh_browser_bg.wasm");
+    }
+
+    const ShellClass =
+      mod.WasmShell ||
+      mod.BrowserShell ||
+      mod.Shell ||
+      Object.values(mod).find((v) => typeof v === "function" && v.prototype);
+
+    if (!ShellClass) {
+      throw new Error("Could not locate shell constructor in wasmsh_browser.js.");
+    }
+
+    shell = new ShellClass();
+
+    await execInShell(
+      [
+        "mkdir -p /home/user",
+        "export HOME=/home/user USER=user LOGNAME=user",
+        "cd /home/user",
+        "printf 'Welcome to the unprivileged browser POSIX shell.\\nType `help` or try pipes, variables, and file redirection.\\n' > /home/user/README.txt",
+      ].join(" && ")
+    );
+    await syncWorkingDirectory();
+
+    term.clear();
+    term.writeln("WebAssembly POSIX Shell (non-root user sandbox). Type 'help' to begin.");
+    ready = true;
+    writePrompt();
+    term.focus();
+  } catch (err) {
+    term.write("\x1b[38;2;248;113;113m");
+    writeLine("Failed to load Wasm shell runtime: " + (err?.message || String(err)));
+    writeLine("Ensure the container was built with `docker compose up -d --build` so /vendor/wasmsh/ is populated.");
+    term.write("\x1b[0m");
+  }
+}
+
+void boot();

@@ -135,43 +135,76 @@ async function execInShell(commandLine) {
   return normaliseResult(await runner.call(shell, commandLine));
 }
 
+async function tryInvokeInit(target, fn) {
+  if (fn.length === 0) {
+    return await fn.call(target);
+  }
+  if (fn.length === 1) {
+    try {
+      return await fn.call(target, {});
+    } catch {
+      return await fn.call(target, undefined);
+    }
+  }
+  return undefined;
+}
+
 async function initialiseRuntime(mod, ShellClass, instance) {
+  const initPattern = /init|setup|start|boot|runtime|create|open|configure/i;
+
   for (const [key, fn] of Object.entries(mod)) {
     if (
       key !== "default" &&
+      key !== "initSync" &&
       typeof fn === "function" &&
       !fn.prototype &&
-      /init|setup|start|boot/i.test(key) &&
-      fn.length === 0
+      initPattern.test(key)
     ) {
-      await fn();
-    }
-  }
-
-  const staticNames = Object.getOwnPropertyNames(ShellClass);
-  for (const name of staticNames) {
-    if (
-      typeof ShellClass[name] === "function" &&
-      /^(create|init|initialise|initialize)$/i.test(name) &&
-      ShellClass[name].length === 0
-    ) {
-      const created = await ShellClass[name]();
-      if (created && typeof created === "object") {
-        instance = created;
+      try {
+        await tryInvokeInit(undefined, fn);
+      } catch {
+        // Ignore incompatible helper signatures.
       }
     }
   }
 
-  const proto = Object.getPrototypeOf(instance);
-  const methods = Object.getOwnPropertyNames(proto);
-  for (const name of methods) {
-    if (
-      name !== "constructor" &&
-      typeof instance[name] === "function" &&
-      /init|setup|start|boot/i.test(name) &&
-      instance[name].length === 0
-    ) {
-      await instance[name]();
+  if (ShellClass) {
+    for (const name of Object.getOwnPropertyNames(ShellClass)) {
+      if (
+        name !== "length" &&
+        name !== "name" &&
+        name !== "prototype" &&
+        name !== "__wrap" &&
+        typeof ShellClass[name] === "function" &&
+        initPattern.test(name)
+      ) {
+        try {
+          const created = await tryInvokeInit(ShellClass, ShellClass[name]);
+          if (created && typeof created === "object") {
+            instance = created;
+          }
+        } catch {
+          // Ignore incompatible static helpers.
+        }
+      }
+    }
+  }
+
+  if (instance) {
+    const proto = Object.getPrototypeOf(instance);
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (
+        name !== "constructor" &&
+        name !== "free" &&
+        typeof instance[name] === "function" &&
+        initPattern.test(name)
+      ) {
+        try {
+          await tryInvokeInit(instance, instance[name]);
+        } catch {
+          // Ignore incompatible instance methods.
+        }
+      }
     }
   }
 
@@ -356,11 +389,22 @@ async function boot() {
       mod.Shell ||
       Object.values(mod).find((v) => typeof v === "function" && v.prototype);
 
-    if (!ShellClass) {
-      throw new Error("Could not locate shell constructor in wasmsh_browser.js.");
-    }
+    const rawInstance = ShellClass ? new ShellClass() : mod;
+    shell = await initialiseRuntime(mod, ShellClass, rawInstance);
 
-    shell = await initialiseRuntime(mod, ShellClass, new ShellClass());
+    const probe = await execInShell("pwd");
+    if (probe.stderr && /runtime not initialized/i.test(probe.stderr)) {
+      const modExports = Object.keys(mod).join(", ");
+      const protoMethods = ShellClass
+        ? Object.getOwnPropertyNames(ShellClass.prototype).join(", ")
+        : "none";
+      const staticMethods = ShellClass
+        ? Object.getOwnPropertyNames(ShellClass).join(", ")
+        : "none";
+      throw new Error(
+        `Runtime still uninitialised.\nModule exports: [${modExports}]\nStatic methods: [${staticMethods}]\nInstance methods: [${protoMethods}]`
+      );
+    }
 
     await execInShell(
       [
@@ -380,7 +424,6 @@ async function boot() {
   } catch (err) {
     term.write("\x1b[38;2;248;113;113m");
     writeLine("Failed to load Wasm shell runtime: " + (err?.message || String(err)));
-    writeLine("Ensure the container was built with `docker compose up -d --build` so /vendor/wasmsh/ is populated.");
     term.write("\x1b[0m");
   }
 }

@@ -21,7 +21,11 @@ RUN ARCH="$(uname -m)" && \
 WORKDIR /src
 RUN git clone --depth 1 https://github.com/mayflower/wasmsh.git .
 
-RUN CRATE_DIR="$(dirname "$(find . -maxdepth 3 -name Cargo.toml -exec grep -l 'wasm-bindgen' {} + | head -n 1)")" && \
+RUN CRATE_MANIFEST="$(find . -mindepth 2 -maxdepth 4 -name Cargo.toml -exec grep -l 'cdylib' {} + | head -n 1)" && \
+    [ -n "$CRATE_MANIFEST" ] || CRATE_MANIFEST="$(find . -mindepth 2 -maxdepth 4 -name Cargo.toml -exec grep -l 'wasm-bindgen' {} + | head -n 1)" && \
+    test -n "$CRATE_MANIFEST" && \
+    CRATE_DIR="$(dirname "$CRATE_MANIFEST")" && \
+    echo "Building wasm crate in: $CRATE_DIR" && \
     wasm-pack build "$CRATE_DIR" --target web --release --out-dir /out --out-name wasmsh_browser && \
     rm -f /out/.gitignore /out/package.json /out/README.md
 
